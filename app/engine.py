@@ -116,13 +116,19 @@ def forward(params: Params, x: np.ndarray, mu: np.ndarray, var: np.ndarray):
                   "zbn": zbn, "a": a}
 
 
-def inference(params: Params, x: np.ndarray) -> np.ndarray:
-    """推理路径：只使用最近完整提交的权重与 BN 运行统计。"""
+def predict_with_bn(params: Params, x: np.ndarray, mu: np.ndarray,
+                    var: np.ndarray) -> np.ndarray:
+    """用显式给定的 BN 均值/总体方差做前向预测。"""
     z1 = x @ params.W1 + params.b1
-    xhat = (z1 - params.running_mean) / np.sqrt(params.running_var + EPS)
+    xhat = (z1 - mu) / np.sqrt(var + EPS)
     zbn = params.gamma * xhat + params.beta
     a = np.maximum(zbn, 0.0)
     return a @ params.W2 + params.b2
+
+
+def inference(params: Params, x: np.ndarray) -> np.ndarray:
+    """普通试推理：只使用最近完整提交的权重与 BN 训练运行统计。"""
+    return predict_with_bn(params, x, params.running_mean, params.running_var)
 
 
 def mse_loss(pred: np.ndarray, y: np.ndarray, n_total: int) -> float:

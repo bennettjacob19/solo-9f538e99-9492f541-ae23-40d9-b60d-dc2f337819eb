@@ -1,4 +1,4 @@
-"""Flask 训练页：提交训练配置、暂停/继续、网页试推理、整批对照。"""
+"""Flask 训练页：提交训练配置、暂停/继续、网页试推理、整批对照、试车标定。"""
 from __future__ import annotations
 
 import copy
@@ -7,6 +7,8 @@ import numpy as np
 from flask import Flask, jsonify, render_template, request
 
 from . import engine
+from .calibration import (MAX_FILES, N_FEATURES, CalibrationError,
+                          parse_csv_text)
 from .data import X, Y
 from .state import RunConfig, manager
 
@@ -151,6 +153,86 @@ def reset():
     manager.phase = "idle"
     manager.progress = "已重置为初始权重"
     return jsonify({"ok": True, "status": manager.snapshot()})
+
+
+# ---------------------------------------------------------- 试车标定
+@app.post("/api/calibration/upload")
+def calibration_upload():
+    """一次上传 1~6 个试车 CSV（multipart），两项额度内整组原子受理。"""
+    files = request.files.getlist("files")
+    if not files:
+        return jsonify({"ok": False, "error": "未收到试车 CSV 文件"}), 400
+    if len(files) > MAX_FILES:
+        return jsonify({"ok": False,
+                        "error": f"一次最多上传 {MAX_FILES} 个试车 CSV"}), 400
+    modes = [m.strip() for m in
+             str(request.form.get("modes", "raw")).split(",") if m.strip()]
+    if len(modes) == 1 and len(files) > 1:
+        modes = modes * len(files)
+    try:
+        retention_limit = int(request.form.get("retention_limit_bytes", ""))
+        recompute_limit = int(request.form.get("recompute_limit_rows", ""))
+    except ValueError:
+        return jsonify({"ok": False,
+                        "error": "留存/重算两项额度必须是整数"}), 400
+    if not (0 <= retention_limit <= 1 << 24):
+        return jsonify({"ok": False, "error": "留存额度超出允许范围"}), 400
+    if not (0 <= recompute_limit <= 1 << 20):
+        return jsonify({"ok": False, "error": "重算额度超出允许范围"}), 400
+    parsed = []
+    try:
+        for i, f in enumerate(files):
+            name = f.filename or f"file{i}.csv"
+            text = f.read().decode("utf-8-sig")
+            parsed.append((name, parse_csv_text(name, text)))
+        st = manager.calibration.accept_group(
+            parsed, modes, retention_limit, recompute_limit)
+    except CalibrationError as exc:
+        return jsonify({"ok": False, "error": str(exc),
+                        "detail": exc.detail}), 400
+    return jsonify({"ok": True, "calibration": st})
+
+
+@app.post("/api/calibration/revoke")
+def calibration_revoke():
+    try:
+        seg_id = int((request.json or {}).get("seg_id"))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "seg_id 必须是整数"}), 400
+    try:
+        st = manager.calibration.revoke(seg_id)
+    except CalibrationError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, "calibration": st})
+
+
+@app.post("/api/calibration/infer")
+def calibration_infer():
+    """现场试推理：有效采样段的标定统计作 BN + 最新提交权重。
+
+    无需等待训练结束；普通试推理（/api/infer）仍用训练运行统计。
+    """
+    payload = request.json or {}
+    features = None
+    if payload.get("features") is not None:
+        try:
+            rows = np.asarray(payload["features"], dtype=np.float64)
+        except Exception as exc:  # noqa: BLE001
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        if rows.ndim == 1:
+            rows = rows[None, :]
+        if rows.ndim != 2 or rows.shape[1] != N_FEATURES:
+            return jsonify({"ok": False,
+                            "error": "特征维度应为 %d" % N_FEATURES}), 400
+        if rows.shape[0] < 1:
+            return jsonify({"ok": False, "error": "至少需要 1 行特征"}), 400
+        features = rows
+    snap, step, digest = manager.committed_snapshot()
+    try:
+        result = manager.calibration.infer(snap, step, digest, features)
+    except CalibrationError as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    return jsonify({"ok": True, **result})
 
 
 def main() -> None:

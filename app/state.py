@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from . import engine
+from .calibration import CalibrationStore
 from .data import X, Y
 from .engine import Params
 from .scratch import ScratchDisk, ScratchIOError
@@ -54,13 +55,18 @@ class TrainingManager:
         self._faults_pending: dict = {}
         self.started_at: float | None = None
         self.finished_at: float | None = None
+        # 试车标定库：随设备工况存在，训练提交/重置不清空
+        self.calibration = CalibrationStore()
 
     # ------------------------------------------------------------ 推理
-    def infer(self, x_rows: np.ndarray) -> np.ndarray:
+    def committed_snapshot(self) -> tuple[Params, int, str]:
+        """取最近一次完整提交的权重深拷贝、步数与摘要（原子）。"""
         with self._lock:
-            # 深拷贝提交态，推理期间即便训练提交也互不干扰
-            snap = self.committed.clone()
-            step = self.step
+            return self.committed.clone(), self.step, self.committed.digest()
+
+    def infer(self, x_rows: np.ndarray) -> np.ndarray:
+        # 深拷贝提交态，推理期间即便训练提交也互不干扰
+        snap, step, _ = self.committed_snapshot()
         pred = engine.inference(snap, np.asarray(x_rows, dtype=np.float64))
         return pred, step
 
@@ -238,6 +244,7 @@ class TrainingManager:
                 "n_samples": X.shape[0],
                 "n_features": X.shape[1],
                 "n_targets": Y.shape[1],
+                "calibration": self.calibration.status(),
             }
 
 

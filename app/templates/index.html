@@ -37,12 +37,21 @@
   .budgets { background:#fefce8; border:1px solid #fde68a; border-radius:8px; padding:8px 10px; margin-top:8px; font-size:12px; }
   #inferOut { white-space:pre-wrap; font-size:12px; }
   .strat-memory { color:#1d4ed8; } .strat-disk { color:#b45309; } .strat-recompute { color:#7c3aed; }
+  select,input[type=file] { width:100%; padding:5px 6px; border:1px solid var(--bd); border-radius:6px; font-size:12px; background:#fff; }
+  .filemode { display:grid; grid-template-columns:1fr 92px; gap:6px; align-items:center; margin-top:4px; font-size:12px; }
+  .filemode .fname { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#374151; }
+  .banner { display:none; background:#fef2f2; border:1px solid #fecaca; color:var(--err); border-radius:8px; padding:8px 10px; font-size:12px; margin-bottom:8px; }
+  .banner.show { display:block; }
+  .seg-revoke { margin:0; padding:2px 8px; font-size:11px; background:#6b7280; }
+  .seg-revoke:disabled { opacity:.35; }
+  .kind-raw { color:#1d4ed8; } .kind-stats { color:#7c3aed; }
+  .seg-revoked { color:#9ca3af; text-decoration:line-through; }
 </style>
 </head>
 <body>
 <header>
   <h1>微批 SGD 训练台</h1>
-  <p>模型: Linear → BatchNorm → ReLU → Linear（float64）｜数据集: 内置传感器回归，<span id="dsInfo">…</span> 个样本行｜预算三项均按样本行计量</p>
+  <p>模型: Linear → BatchNorm → ReLU → Linear（float64）｜数据集: 内置传感器回归，<span id="dsInfo">…</span> 个样本行｜训练预算三项按样本行计量｜换工况试车标定：留存按 float64 字节、重算按重读行</p>
 </header>
 <main>
   <section>
@@ -89,6 +98,32 @@
       <button id="btnRef" class="secondary">跑一次整批参照</button>
       <pre id="refOut">尚未运行</pre>
     </div>
+
+    <div class="card" style="margin-top:16px">
+      <h2>4. 试车标定上传（设备换工况）</h2>
+      <div class="muted">一次上传 1~6 个试车 CSV，每个文件 1~128 行、8 列读数（±10 内，无标签）。每段可选留存形式：<b>原始读数</b>（重算需重读原始行）或 <b>标定统计</b>（随权重解析重算，不占重读）。</div>
+      <label>试车 CSV 文件（可多选，≤6 个）</label>
+      <input id="calibFiles" type="file" accept=".csv" multiple>
+      <div id="fileModes"></div>
+      <div class="budgets">
+        <b>两项额度（整组原子受理，超额沿用原组）</b>
+        <div class="row2">
+          <div><label>留存上限（字节，float64 数组实际字节）</label><input id="retention_limit" type="number" value="49152" min="0"></div>
+          <div><label>重算上限（一次重算重读的原始行）</label><input id="recompute_limit" type="number" value="768" min="0"></div>
+        </div>
+      </div>
+      <button id="btnUpload">上传并受理整组</button>
+      <div id="uploadMsg" class="err"></div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h2>5. 现场试推理（标定统计 BN，无需等训练结束）</h2>
+      <div class="muted">以受理时的有效采样段与最新提交权重为准：有效读数在这套权重下的首层输出均值/总体方差作为 BatchNorm 统计，预测温度与振动。留空则取各有效段的均值读数（每段一行）。普通试推理（卡片 2）仍用训练运行统计。</div>
+      <label>输入特征行（每行一组，逗号分隔）</label>
+      <input id="calibInferInput" type="text" placeholder="留空 = 各有效段均值行">
+      <button id="btnCalibInfer">现场试推理</button>
+      <div id="calibInferOut" class="muted" style="white-space:pre-wrap;font-size:12px"></div>
+    </div>
   </section>
 
   <section>
@@ -101,6 +136,20 @@
         <b>提交权重摘要(sha256前16位)</b><span id="stDigest">-</span>
         <b>最近一次 loss（整批 MSE）</b><span id="stLoss">-</span>
         <b>最近错误</b><span id="stErr" class="muted">无</span>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h2>标定状态（试车采样段）</h2>
+      <div id="recalBanner" class="banner">全部采样段已撤销（或尚未上传），请重新上传试车 CSV 完成标定。</div>
+      <table id="segTable">
+        <tr><th>#</th><th>文件</th><th>行数</th><th>留存形式</th><th>留存字节</th><th>重读行</th><th>状态</th><th></th></tr>
+      </table>
+      <div class="kv" style="margin-top:8px">
+        <b>留存字节（有效段合计/上限）</b><span id="calBytes">-</span>
+        <b>一次重算重读行（合计/上限）</b><span id="calRows">-</span>
+        <b>本次现场推理重读行数</b><span id="calLastRead">-</span>
+        <b>本次现场推理留存字节</b><span id="calLastBytes">-</span>
       </div>
     </div>
 
@@ -173,6 +222,29 @@ async function refresh() {
   const h = $('histTable');
   h.innerHTML = '<tr><th>步</th><th>loss</th><th>内存峰值</th><th>写盘</th><th>读盘</th><th>重算</th><th>策略计数(内存/盘/重算)</th></tr>' +
     s.history.map(r=>`<tr><td>${r.step}</td><td>${r.loss.toExponential(3)}</td><td>${r.mem_peak_rows}</td><td>${r.scratch_write_rows}</td><td>${r.scratch_read_rows}</td><td>${r.recompute_rows}</td><td>${r.strategy_counts.memory}/${r.strategy_counts.disk}/${r.strategy_counts.recompute}</td></tr>`).join('');
+
+  // ---- 标定状态 ----
+  const c = s.calibration;
+  $('recalBanner').className = 'banner' + (c.needs_recalibration ? ' show' : '');
+  $('segTable').innerHTML = '<tr><th>#</th><th>文件</th><th>行数</th><th>留存形式</th><th>留存字节</th><th>重读行</th><th>状态</th><th></th></tr>' +
+    c.segments.map(g=>`<tr>
+      <td>${g.seg_id}</td>
+      <td class="${g.valid?'':'seg-revoked'}">${g.name}</td>
+      <td>${g.rows}</td>
+      <td><span class="kind-${g.kind}">${g.kind==='raw'?'原始读数':'标定统计'}</span></td>
+      <td>${g.retained_bytes}</td>
+      <td>${g.recompute_rows}</td>
+      <td>${g.valid?'<span class="tag ok">有效</span>':'<span class="tag idle">已撤销</span>'}</td>
+      <td>${g.valid?`<button class="seg-revoke" data-seg="${g.seg_id}">撤销</button>`:''}</td>
+    </tr>`).join('');
+  $('calBytes').textContent = `${c.retained_bytes} / ${c.retention_limit_bytes}`;
+  $('calRows').textContent = `${c.recompute_rows} / ${c.recompute_limit_rows}`;
+  if (c.last_infer) {
+    $('calLastRead').textContent = `${c.last_infer.rows_reread} 行（第 ${c.last_infer.step_used} 次提交权重，${c.last_infer.n_valid_segments} 段/${c.last_infer.n_valid_rows} 行有效读数）`;
+    $('calLastBytes').textContent = `${c.last_infer.retained_bytes} 字节`;
+  } else {
+    $('calLastRead').textContent = '-'; $('calLastBytes').textContent = '-';
+  }
 }
 $('btnStart').onclick = async () => {
   $('formMsg').textContent = '';
@@ -208,6 +280,61 @@ $('btnRef').onclick = async () => {
   if (!r.ok) { $('refOut').textContent = r.error; return; }
   $('refOut').textContent = JSON.stringify({loss:r.loss, reference_digest:r.reference_digest,
     committed_digest:r.committed_digest, 提交态未被修改: r.reference_digest!==r.committed_digest}, null, 2);
+};
+
+// ---- 试车标定上传 ----
+$('calibFiles').onchange = () => {
+  const files = [...$('calibFiles').files];
+  const fm = $('fileModes');
+  if (files.length > 6) { $('uploadMsg').textContent = '一次最多 6 个试车 CSV'; $('calibFiles').value=''; fm.innerHTML=''; return; }
+  $('uploadMsg').textContent = '';
+  fm.innerHTML = files.map((f,i)=>`<div class="filemode">
+    <span class="fname" title="${f.name}">${f.name}（${f.size} B）</span>
+    <select id="mode_${i}"><option value="raw">原始读数</option><option value="stats">标定统计</option></select>
+  </div>`).join('');
+};
+$('btnUpload').onclick = async () => {
+  $('uploadMsg').textContent = '';
+  const files = [...$('calibFiles').files];
+  if (!files.length) { $('uploadMsg').textContent = '请先选择试车 CSV 文件'; return; }
+  const fd = new FormData();
+  files.forEach(f => fd.append('files', f));
+  fd.append('modes', files.map((_,i)=>$('mode_'+i).value).join(','));
+  fd.append('retention_limit_bytes', $('retention_limit').value);
+  fd.append('recompute_limit_rows', $('recompute_limit').value);
+  const r = await (await fetch('/api/calibration/upload', {method:'POST', body:fd})).json();
+  if (!r.ok) {
+    const d = r.detail ? `\n需要 留存 ${r.detail.retained_bytes} B / 重读 ${r.detail.recompute_rows} 行；上限 ${r.detail.retention_limit_bytes} B / ${r.detail.recompute_limit_rows} 行` : '';
+    $('uploadMsg').textContent = r.error + d;
+  } else {
+    $('uploadMsg').textContent = '';
+    $('calibFiles').value = ''; $('fileModes').innerHTML = '';
+  }
+  refresh();
+};
+$('segTable').onclick = async (ev) => {
+  const btn = ev.target.closest('.seg-revoke');
+  if (!btn) return;
+  const r = await api('/api/calibration/revoke', {seg_id: +btn.dataset.seg});
+  if (!r.ok) $('uploadMsg').textContent = r.error;
+  refresh();
+};
+$('btnCalibInfer').onclick = async () => {
+  let features = null;
+  const txt = $('calibInferInput').value.trim();
+  if (txt) {
+    features = txt.split('\n').map(line => line.split(',').map(Number));
+    if (features.flat().some(Number.isNaN)) { $('calibInferOut').textContent='解析失败：请使用逗号分隔数字'; return; }
+  }
+  const r = await api('/api/calibration/infer', features ? {features} : {});
+  if (!r.ok) { $('calibInferOut').textContent = r.error; return; }
+  const fmt = a => JSON.stringify(a.map(v=>Array.isArray(v)?v.map(x=>+x.toFixed(6)):+v.toFixed(6)));
+  $('calibInferOut').textContent =
+    `BN 来源：试车标定统计（第 ${r.step_used} 次完整提交的权重，摘要 ${r.committed_digest}）\n` +
+    `有效采样段 ${r.n_valid_segments} 个 / 有效读数 ${r.n_valid_rows} 行（${r.input_desc}）\n` +
+    `留存字节 ${r.retained_bytes} B｜本次推理重读 ${r.rows_reread} 行（重算上限 ${r.recompute_limit_rows} 行）\n` +
+    `输入 ${r.input.length} 行，预测（温度, 振动）:\n${fmt(r.prediction)}`;
+  refresh();
 };
 refresh();
 setInterval(refresh, 1000);
